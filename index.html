@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>剛性 ODE 求解 Stiff ODE Solver</title>
+<style>
+:root{--bg:#0b1410;--card:#122019;--card2:#182a20;--ink:#eafff2;--mut:#9fc4ae;--acc:#2ee6a8;--acc2:#ffd166;--bad:#ff7a90;--line:#254434}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:radial-gradient(900px 500px at 85% -10%,#14402c,var(--bg));color:var(--ink);line-height:1.55}
+main{max-width:1080px;margin:auto;padding:20px 16px 48px}h1{font-size:clamp(1.5rem,5vw,2.4rem);margin:.2em 0}.sub{color:var(--mut)}
+.grid{display:grid;gap:14px}@media(min-width:860px){.grid{grid-template-columns:.85fr 1.15fr}}
+.card{background:linear-gradient(180deg,var(--card2),var(--card));border:1px solid var(--line);border-radius:16px;padding:16px;box-shadow:0 10px 30px #0006}
+label{display:block;font-size:.86rem;color:var(--mut);margin:12px 0 4px}
+select,input[type=range]{width:100%;accent-color:var(--acc)}
+select{background:#0a1710;color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:10px}
+button{background:var(--acc);color:#04241a;border:0;border-radius:10px;padding:11px 16px;font-weight:800;cursor:pointer;margin-top:14px}
+canvas{width:100%;height:auto;background:#08120c;border:1px solid var(--line);border-radius:12px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-top:12px}
+.stat{background:#0a1710;border:1px solid var(--line);border-radius:12px;padding:10px}.stat b{display:block;font-size:1.15rem;color:var(--acc2)}
+.stat span{font-size:.8rem;color:var(--mut)}pre{background:#08120c;border:1px solid var(--line);border-radius:10px;padding:12px;overflow:auto;font:13px/1.6 ui-monospace,monospace;white-space:pre-wrap}
+.mut{color:var(--mut);font-size:.92rem}footer{color:var(--mut);font-size:.85rem;margin-top:22px;border-top:1px solid var(--line);padding-top:14px}
+.legend span{margin-right:14px;font-size:.88rem}.dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px}
+</style>
+</head>
+<body>
+<main>
+<h1>剛性 ODE 求解 <span style="color:var(--acc)">Stiff ODE Solver</span></h1>
+<p class="sub">Robertson 化學動力學是剛性問題的經典試金石：反應速率跨越 10⁷ 倍，顯式方法被迫用極小步長，隱式方法卻能大步跨越。實作 Rosenbrock-Euler（線性隱式）與 TR-BDF2（梯形 + BDF2，L-穩定、二階），皆含 Newton 迭代、解析 Jacobian 與自適應步長（step-doubling 誤差估計）。</p>
+
+<div class="grid">
+<section class="card">
+<label for="problem">問題</label>
+<select id="problem">
+<option value="robertson">Robertson 化學反應（剛性）</option>
+<option value="vdp">van der Pol μ=100（剛性振盪）</option>
+<option value="linear">線性剛性衰減 y′=−1000(y−cos t)−sin t</option>
+</select>
+<label for="method">方法</label>
+<select id="method">
+<option value="trbdf2">TR-BDF2（隱式，L-穩定，二階）</option>
+<option value="rosenbrock">Rosenbrock-Euler（線性隱式，一階）</option>
+<option value="rk4">RK4（顯式，對照組）</option>
+<option value="euler">顯式 Euler（對照組）</option>
+</select>
+<label for="tol">容差 tol = <span id="tolVal">1e-8</span></label>
+<input type="range" id="tol" min="-11" max="-4" step="1" value="-8">
+<label for="tend">結束時間 t<sub>end</sub></label>
+<select id="tend"><option value="40">40</option><option value="400">400</option><option value="40000">4×10⁴</option><option value="4000000">4×10⁶</option></select>
+<button id="btnRun">▶ 求解</button>
+<div class="stats">
+<div class="stat"><b id="stSteps">—</b><span>接受步數</span></div>
+<div class="stat"><b id="stRej">—</b><span>拒絕步數</span></div>
+<div class="stat"><b id="stH">—</b><span>最大步長 h</span></div>
+<div class="stat"><b id="stFinal">—</b><span>終值 y₁</span></div>
+</div>
+<pre id="out">尚未求解。</pre>
+<p class="mut">試試顯式 Euler 解 Robertson 到 t=40：自適應控制器會把步長壓到 ~10⁻⁵ 以下、步數爆炸——這正是「剛性」的定義：穩定性而非精度限制了步長。</p>
+</section>
+
+<section class="card">
+<h2 style="margin-top:0">解軌跡（時間軸依問題縮放）</h2>
+<canvas id="chart" width="640" height="360"></canvas>
+<p class="legend" id="legend"></p>
+<h2>穩定區域 |R(z)| ≤ 1</h2>
+<label for="stabMethod">方法</label>
+<select id="stabMethod">
+<option value="trbdf2">TR-BDF2（L-穩定：左半平面全穩定）</option>
+<option value="rosenbrock">Rosenbrock-Euler / 隱式 Euler（A-穩定）</option>
+<option value="rk4">RK4（有界區域）</option>
+<option value="euler">顯式 Euler（單位圓盤）</option>
+</select>
+<canvas id="stab" width="480" height="360"></canvas>
+<p class="mut">z = hλ。剛性特徵值 λ 很大（Robertson 約 −10⁴…−10⁷ 量級），顯式方法的 h 必須小到讓 z 落進那一小塊區域；A/L-穩定方法的區域包含整個左半平面，步長只受精度限制。</p>
+</section>
+</div>
+
+<section class="card" style="margin-top:14px">
+<h2 style="margin-top:0">方法說明與誠實標示</h2>
+<p class="mut">TR-BDF2：γ=2−√2，第一階段梯形法到 t+γh，第二階段 BDF2 到 t+h；每階段以 Newton 法解非線性方程（解析 Jacobian、3×3 高斯消去）。Rosenbrock-Euler：每步只解一次線性系統 (I−hJ)k = h·f(y)。誤差估計採 step-doubling（一步 vs 兩半步），控制器 h ← h·min(5, max(0.2, 0.9·err<sup>−1/(p+1)</sup>))。</p>
+<p class="mut"><b>誠實標示：</b>教育實作，非生產級求解器（無稠密輸出、無事件偵測、Newton 無阻尼線搜尋）；step-doubling 成本高於嵌入式估計，僅為教學透明。Robertson 參考值 y(40)≈(0.71583, 9.186×10⁻⁶, 0.28416)。</p>
+</section>
+<footer>免責聲明：本網站為非營利教育用途，數值結果為教學示範，不應用於工程或化學製程決策。</footer>
+</main>
+
+<script>
+"use strict";
+/* ===== Stiff ODE: Rosenbrock-Euler + TR-BDF2, adaptive step-doubling ===== */
+const PROBLEMS={
+ robertson:{name:"Robertson",dim:3,y0:[1,0,0],labels:["y₁ 基質","y₂ 中間物","y₃ 產物"],
+  f:(t,y)=>[-0.04*y[0]+1e4*y[1]*y[2],
+             0.04*y[0]-1e4*y[1]*y[2]-3e7*y[1]*y[1],
+             3e7*y[1]*y[1]],
+  jac:(t,y)=>[[-0.04,1e4*y[2],1e4*y[1]],
+              [0.04,-1e4*y[2]-6e7*y[1],-1e4*y[1]],
+              [0,6e7*y[1],0]]},
+ vdp:{name:"van der Pol μ=100",dim:2,y0:[2,0],labels:["x 位移","v 速度"],
+  f:(t,y)=>[y[1],100*(1-y[0]*y[0])*y[1]-y[0]],
+  jac:(t,y)=>[[0,1],[-200*y[0]*y[1]-1,100*(1-y[0]*y[0])]]},
+ linear:{name:"線性剛性衰減",dim:1,y0:[2],labels:["y（真解 cos t+e^−1000t）"],
+  f:(t,y)=>[-1000*(y[0]-Math.cos(t))-Math.sin(t)],
+  jac:()=> [[-1000]]}
+};
+function solveLinear(A,b){const n=b.length,M=A.map((r,i)=>r.concat(b[i]));
+  for(let c=0;c<n;c++){let piv=c;for(let r=c+1;r<n;r++)if(Math.abs(M[r][c])>Math.abs(M[piv][c]))piv=r;
+    if(Math.abs(M[piv][c])<1e-300)throw new Error("奇異矩陣");
+    const tmp=M[c];M[c]=M[piv];M[piv]=tmp;
+    for(let r=c+1;r<n;r++){const f=M[r][c]/M[c][c];for(let k=c;k<=n;k++)M[r][k]-=f*M[c][k];}}
+  const x=new Array(n).fill(0);
+  for(let r=n-1;r>=0;r--){let s=M[r][n];for(let k=r+1;k<n;k++)s-=M[r][k]*x[k];x[r]=s/M[r][r];}
+  return x;}
+/* Newton solve G(z)=z - a*h*f(tz,z) - rhs = 0 */
+function implicitStage(prob,tz,a,h,rhs,z0){
+  let z=z0.slice();
+  for(let it=0;it<50;it++){
+    const f=prob.f(tz,z),J=prob.jac(tz,z),n=z.length;
+    const G=z.map((zi,i)=>zi-a*h*f[i]-rhs[i]);
+    const norm=Math.max.apply(null,G.map(Math.abs));
+    if(norm<1e-13)return z;
+    const A=J.map((row,i)=>row.map((v,j)=>(i===j?1:0)-a*h*v));
+    const dz=solveLinear(A,G.map(v=>-v));
+    z=z.map((zi,i)=>zi+dz[i]);
+    if(!z.every(Number.isFinite))throw new Error("Newton 發散");
+  }
+  throw new Error("Newton 未收斂");}
+const GAMMA=2-Math.sqrt(2);
+const STEPPERS={
+ euler:{order:1,step(prob,t,y,h){const f=prob.f(t,y);return y.map((yi,i)=>yi+h*f[i]);}},
+ rk4:{order:4,step(prob,t,y,h){
+   const k1=prob.f(t,y),k2=prob.f(t+h/2,y.map((yi,i)=>yi+h/2*k1[i])),
+         k3=prob.f(t+h/2,y.map((yi,i)=>yi+h/2*k2[i])),k4=prob.f(t+h,y.map((yi,i)=>yi+h*k3[i]));
+   return y.map((yi,i)=>yi+h/6*(k1[i]+2*k2[i]+2*k3[i]+k4[i]));}},
+ rosenbrock:{order:1,step(prob,t,y,h){ // (I-hJ)k = h f(y)
+   const f=prob.f(t,y),J=prob.jac(t,y),n=y.length;
+   const A=J.map((row,i)=>row.map((v,j)=>(i===j?1:0)-h*v));
+   const k=solveLinear(A,f.map(v=>h*v));
+   return y.map((yi,i)=>yi+k[i]);}},
+ trbdf2:{order:2,step(prob,t,y,h){
+   const g=GAMMA,f0=prob.f(t,y);
+   const rhs1=y.map((yi,i)=>yi+g*h/2*f0[i]);
+   const yg=implicitStage(prob,t+g*h,g*h/2,1,rhs1,y); // a*h folded: a=g*h/2,h=1
+   const w=1/(g*(2-g)),c=((1-g)*(1-g))/(g*(2-g)),d=(1-g)/(2-g);
+   const rhs2=yg.map((v,i)=>w*v-c*y[i]);
+   return implicitStage(prob,t+h,d*h,1,rhs2,yg);}}
+};
+function solve(opts){
+  const prob=PROBLEMS[opts.problem||"robertson"];
+  const method=opts.method||"trbdf2",stepper=STEPPERS[method];
+  const tol=opts.tol||1e-8,tEnd=opts.tEnd||40;
+  const maxSteps=opts.maxSteps||200000;
+  let t=0,y=prob.y0.slice(),h=opts.h0||Math.min(1e-6,tEnd/100);
+  const ts=[0],ys=[y.slice()];let steps=0,rejected=0,hMax=0,hMin=Infinity;
+  const scale=yi=>tol+tol*Math.abs(yi);
+  while(t<tEnd-1e-15){
+    if(steps+rejected>maxSteps)return{ok:false,error:"步數超過上限 "+maxSteps+"（剛性使顯式方法步長受限）",
+      t:ts,y:ys,steps,rejected,hMax,final:y,finalT:t};
+    h=Math.min(h,tEnd-t);
+    let y1,y2;
+    try{y1=stepper.step(prob,t,y,h);
+        const yh=stepper.step(prob,t,y,h/2);
+        y2=stepper.step(prob,t+h/2,yh,h/2);
+    }catch(e){h*=0.5;rejected++;if(h<1e-15)return{ok:false,error:String(e.message||e),t:ts,y:ys,steps,rejected,final:y,finalT:t};continue;}
+    const p=stepper.order,div=Math.pow(2,p)-1;
+    let err=0;for(let i=0;i<y.length;i++){
+      const e=Math.abs(y2[i]-y1[i])/div/scale(y2[i]);err=Math.max(err,e);}
+    if(!Number.isFinite(err)){h*=0.25;rejected++;continue;}
+    if(err<=1||h<=1e-14){
+      // Richardson extrapolation raises order by one
+      y=y2.map((v,i)=>v+(v-y1[i])/div);t+=h;steps++;
+      hMax=Math.max(hMax,h);hMin=Math.min(hMin,h);
+      ts.push(t);ys.push(y.slice());
+    }else rejected++;
+    const factor=err===0?5:Math.min(5,Math.max(0.2,0.9*Math.pow(err,-1/(p+1))));
+    h*=factor;
+  }
+  return{ok:true,t:ts,y:ys,steps,rejected,hMax,hMin,final:y,finalT:t,method,problem:opts.problem||"robertson"};}
+/* stability function R(z), z complex */
+function stabilityR(method,x,yy){
+  // complex arithmetic helpers
+  const add=(a,b)=>[a[0]+b[0],a[1]+b[1]],mul=(a,b)=>[a[0]*b[0]-a[1]*b[1],a[0]*b[1]+a[1]*b[0]];
+  const div=(a,b)=>{const d=b[0]*b[0]+b[1]*b[1];return[(a[0]*b[0]+a[1]*b[1])/d,(a[1]*b[0]-a[0]*b[1])/d];};
+  const z=[x,yy],one=[1,0];
+  let R;
+  if(method==="euler")R=add(one,z);
+  else if(method==="rk4"){const z2=mul(z,z),z3=mul(z2,z),z4=mul(z3,z);
+    R=add(one,add(z,add([z2[0]/2,z2[1]/2],add([z3[0]/6,z3[1]/6],[z4[0]/24,z4[1]/24]))));}
+  else if(method==="rosenbrock")R=div(one,[1-x,-yy]);
+  else{const g=GAMMA,w=1/(g*(2-g)),c=((1-g)*(1-g))/(g*(2-g)),d=(1-g)/(2-g);
+    const yg=div(add(one,[g*x/2,g*yy/2]),[1-g*x/2,-g*yy/2]);
+    const num=[w*yg[0]-c,w*yg[1]];
+    R=div(num,[1-d*x,-d*yy]);}
+  return Math.hypot(R[0],R[1]);}
+/* ----- UI ----- */
+const $=id=>document.getElementById(id);
+const COLORS=["#2ee6a8","#ffd166","#ff7a90","#7cc7ff"];
+function ctxOf(id){try{const c=$(id);return c&&c.getContext?c.getContext("2d"):null;}catch(e){return null;}}
+function drawChart(res){
+  const ctx=ctxOf("chart");if(!ctx)return;
+  const W=640,H=360,pad=44;ctx.clearRect(0,0,W,H);
+  const prob=PROBLEMS[res.problem];
+  const useLog=res.problem==="robertson";
+  const tx=t=>useLog?Math.log10(1+t):t;
+  const tMax=tx(res.t[res.t.length-1])||1;
+  let lo=Infinity,hi=-Infinity;
+  res.y.forEach(row=>row.forEach(v=>{lo=Math.min(lo,v);hi=Math.max(hi,v);}));
+  if(hi-lo<1e-12){hi+=1;lo-=1;}
+  ctx.strokeStyle="#254434";ctx.fillStyle="#9fc4ae";ctx.font="12px system-ui";
+  for(let i=0;i<=4;i++){const yy=pad+(H-2*pad)*i/4,val=hi-(hi-lo)*i/4;
+    ctx.beginPath();ctx.moveTo(pad,yy);ctx.lineTo(W-10,yy);ctx.stroke();
+    ctx.fillText(val.toPrecision(2),4,yy+4);}
+  ctx.fillText(useLog?"log₁₀(1+t) →":"t →",W-90,H-8);
+  for(let d=0;d<prob.dim;d++){
+    ctx.strokeStyle=COLORS[d];ctx.lineWidth=2;ctx.beginPath();
+    res.t.forEach((t,i)=>{const px=pad+(W-pad-12)*tx(t)/tMax;
+      const py=pad+(H-2*pad)*(1-(res.y[i][d]-lo)/(hi-lo));
+      i===0?ctx.moveTo(px,py):ctx.lineTo(px,py);});
+    ctx.stroke();}
+  $("legend").innerHTML=prob.labels.map((l,i)=>
+    '<span><span class="dot" style="background:'+COLORS[i]+'"></span>'+l+"</span>").join("");}
+function drawStab(){
+  const ctx=ctxOf("stab");if(!ctx)return;
+  const W=480,H=360,method=$("stabMethod").value;
+  const x0=-6,x1=2,y0=-4,y1=4;
+  const img=ctx.createImageData(W,H);
+  for(let py=0;py<H;py++)for(let px=0;px<W;px++){
+    const x=x0+(x1-x0)*px/W,y=y1-(y1-y0)*py/H;
+    const r=stabilityR(method,x,y),idx=(py*W+px)*4;
+    if(r<=1){img.data[idx]=46;img.data[idx+1]=230;img.data[idx+2]=168;img.data[idx+3]=200;}
+    else{img.data[idx]=18;img.data[idx+1]=32;img.data[idx+2]=25;img.data[idx+3]=255;}}
+  ctx.putImageData(img,0,0);
+  ctx.strokeStyle="#eafff2";ctx.lineWidth=1;
+  const zx=W*(0-x0)/(x1-x0),zy=H*(y1-0)/(y1-y0);
+  ctx.beginPath();ctx.moveTo(zx,0);ctx.lineTo(zx,H);ctx.moveTo(0,zy);ctx.lineTo(W,zy);ctx.stroke();
+  ctx.fillStyle="#eafff2";ctx.font="12px system-ui";
+  ctx.fillText("Re(z)",W-44,zy-6);ctx.fillText("Im(z)",zx+6,14);ctx.fillText("−6",4,zy-6);}
+function run(){
+  const problem=$("problem").value,method=$("method").value;
+  const tol=Math.pow(10,+$("tol").value);
+  let tEnd=+$("tend").value;
+  if(problem==="vdp")tEnd=Math.min(tEnd,300);
+  if(problem==="linear")tEnd=Math.min(tEnd,20);
+  const t0=performance.now();
+  const res=solve({problem,method,tol,tEnd,maxSteps:60000});
+  const ms=(performance.now()-t0).toFixed(0);
+  $("stSteps").textContent=res.steps;$("stRej").textContent=res.rejected;
+  $("stH").textContent=res.hMax?res.hMax.toExponential(2):"—";
+  $("stFinal").textContent=res.final[0].toPrecision(6);
+  const prob=PROBLEMS[problem];
+  let txt=(res.ok?"✓ 完成":"✗ "+res.error)+"\n"+prob.name+" / "+method+" / tol="+tol.toExponential(0)
+    +" / t→"+res.finalT.toPrecision(6)+" / "+ms+" ms\n終值："
+    +res.final.map((v,i)=>prob.labels[i]+" = "+v.toPrecision(8)).join("\n");
+  if(problem==="robertson")txt+="\n守恆檢查 y₁+y₂+y₃ = "+res.final.reduce((a,b)=>a+b,0).toPrecision(10)+"（應為 1）";
+  $("out").textContent=txt;
+  if(res.t.length>1)drawChart(res);}
+$("tol").addEventListener("input",()=>{$("tolVal").textContent="1e"+$("tol").value;});
+$("btnRun").addEventListener("click",run);
+$("stabMethod").addEventListener("change",drawStab);
+run();drawStab();
+window.__app={solve,PROBLEMS,STEPPERS,stabilityR,solveLinear,GAMMA,
+  robertsonF:PROBLEMS.robertson.f,robertsonJac:PROBLEMS.robertson.jac};
+</script>
+</body>
+</html>
